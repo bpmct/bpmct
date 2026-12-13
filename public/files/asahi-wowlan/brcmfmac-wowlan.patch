@@ -1,0 +1,1225 @@
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order -x '*.pre-*' -x '*.orig' a/cfg80211.c b/cfg80211.c
+--- a/cfg80211.c	2026-11-16 13:42:04.000000000 -0700
++++ b/cfg80211.c	2026-12-13 11:39:39.622124643 -0700
+@@ -5,6 +5,7 @@
+ 
+ /* Toplevel file. Relies on dhd_linux.c to send commands to the dongle. */
+ 
++#include <linux/hex.h>
+ #include <linux/kernel.h>
+ #include <linux/etherdevice.h>
+ #include <linux/module.h>
+@@ -4033,6 +4034,203 @@
+ 
+ #endif /* CONFIG_PM */
+ 
++/*
++ * Host-wake WoWLAN for firmware without the "wowl" iovar (Apple BCM4387/4388).
++ *
++ * The chip stays associated across suspend.  The firmware packet filter
++ * (whitelist mode) decides which frames are worth waking the host for, and
++ * the bus driver takes the firmware through the normal host-sleep handshake
++ * (D3_INFORM / D3_ACK), so the firmware does not touch host memory or the
++ * message rings while the system sleeps.  See pcie.c for the wake side.
++ */
++static int brcmf_wowl_hostwake = 1;
++module_param_named(wowl_hostwake, brcmf_wowl_hostwake, int, 0444);
++MODULE_PARM_DESC(wowl_hostwake,
++		 "Host-driven WoWLAN when the firmware lacks wowl (PCIe): 0=off (stock behaviour), 1=on");
++
++static int brcmf_wowl_hostwake_d0;
++module_param_named(wowl_hostwake_d0, brcmf_wowl_hostwake_d0, int, 0644);
++MODULE_PARM_DESC(wowl_hostwake_d0,
++		 "Host-wake: 0=function goes to D3hot, wake by PME (default), 1=function stays in D0, wake by MSI or PME");
++
++static int brcmf_wowl_filter = 1;
++module_param_named(wowl_filter, brcmf_wowl_filter, int, 0644);
++MODULE_PARM_DESC(wowl_filter,
++		 "Host-wake filter: 0=none (any frame wakes), 1=follow WoWLAN triggers");
++
++static char *brcmf_wowl_extra_mac;
++module_param_named(wowl_extra_mac, brcmf_wowl_extra_mac, charp, 0644);
++MODULE_PARM_DESC(wowl_extra_mac,
++		 "Host-wake: also wake on magic packets for this MAC (e.g. a wired NIC on the same host)");
++
++#define BRCMF_HOSTWAKE_FILTER_BASE	200
++#define BRCMF_HOSTWAKE_FILTER_COUNT	8
++#define BRCMF_HOSTWAKE_PATTERN_MAX	18
++
++struct brcmf_hostwake_filter_le {
++	__le32 id;
++	__le32 type;
++	__le32 negate_match;
++	__le32 offset;
++	__le32 size_bytes;
++	u8 mask_and_pattern[2 * BRCMF_HOSTWAKE_PATTERN_MAX];
++} __packed;
++
++struct brcmf_hostwake_filter_enable_le {
++	__le32 id;
++	__le32 enable;
++} __packed;
++
++static int brcmf_keepalive_start(struct brcmf_if *ifp, unsigned int interval);
++
++/* 0 = off, 1 = sleep in D3hot (PME wake), 2 = sleep in D0 (MSI or PME wake) */
++int brcmf_wowl_hostwake_mode(void)
++{
++	if (!brcmf_wowl_hostwake)
++		return 0;
++	return brcmf_wowl_hostwake_d0 ? 2 : 1;
++}
++
++bool brcmf_wowl_hostwake_active(struct brcmf_pub *drvr)
++{
++	struct brcmf_cfg80211_info *cfg = drvr ? drvr->config : NULL;
++	struct brcmf_if *ifp;
++
++	if (!cfg || !cfg->wowl.active)
++		return false;
++	ifp = brcmf_get_ifp(drvr, 0);
++	return ifp && !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL);
++}
++
++static void brcmf_hostwake_filter_add(struct brcmf_if *ifp, u32 idx, u32 offset,
++				      const u8 *mask, const u8 *pattern,
++				      u32 len)
++{
++	struct brcmf_hostwake_filter_le f = {};
++	struct brcmf_hostwake_filter_enable_le en;
++	int err;
++
++	if (len > BRCMF_HOSTWAKE_PATTERN_MAX)
++		return;
++	f.id = cpu_to_le32(BRCMF_HOSTWAKE_FILTER_BASE + idx);
++	f.offset = cpu_to_le32(offset);
++	f.size_bytes = cpu_to_le32(len);
++	if (mask)
++		memcpy(f.mask_and_pattern, mask, len);
++	else
++		memset(f.mask_and_pattern, 0xff, len);
++	memcpy(f.mask_and_pattern + len, pattern, len);
++	err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_add", &f,
++				       offsetof(typeof(f), mask_and_pattern) +
++				       2 * len);
++	if (!err) {
++		en.id = f.id;
++		en.enable = cpu_to_le32(1);
++		err = brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
++					       sizeof(en));
++	}
++	if (err)
++		brcmf_err("host-wake filter %u failed, err=%d\n", idx, err);
++}
++
++static void brcmf_hostwake_filters_clear(struct brcmf_if *ifp)
++{
++	struct brcmf_hostwake_filter_enable_le en;
++	u32 i;
++
++	for (i = 0; i < BRCMF_HOSTWAKE_FILTER_COUNT; i++) {
++		en.id = cpu_to_le32(BRCMF_HOSTWAKE_FILTER_BASE + i);
++		en.enable = 0;
++		/* errors are expected for filters that were never installed */
++		brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
++					 sizeof(en));
++		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
++					BRCMF_HOSTWAKE_FILTER_BASE + i);
++	}
++}
++
++/* Firmware side of host-wake: power save, wake filters, keep-alive. */
++static void brcmf_hostwake_arm(struct brcmf_cfg80211_info *cfg,
++			       struct brcmf_if *ifp, bool any)
++{
++	static const u8 unicast_mask[] = { 0x01 };
++	static const u8 unicast_pat[] = { 0x00 };
++	static const u8 eapol_pat[] = { 0x88, 0x8e };
++	u8 magic[BRCMF_HOSTWAKE_PATTERN_MAX];
++
++	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &cfg->wowl.pre_pmmode);
++	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
++
++	brcmf_hostwake_filters_clear(ifp);
++	if (brcmf_wowl_filter) {
++		/* magic packet: 6 x ff, then the MAC repeated */
++		memset(magic, 0xff, ETH_ALEN);
++		memcpy(magic + ETH_ALEN, ifp->mac_addr, ETH_ALEN);
++		memcpy(magic + 2 * ETH_ALEN, ifp->mac_addr, ETH_ALEN);
++		/* raw ethertype 0x0842, UDP over IPv4, UDP over IPv6 */
++		brcmf_hostwake_filter_add(ifp, 0, 14, NULL, magic, sizeof(magic));
++		brcmf_hostwake_filter_add(ifp, 1, 42, NULL, magic, sizeof(magic));
++		brcmf_hostwake_filter_add(ifp, 2, 62, NULL, magic, sizeof(magic));
++		if (brcmf_wowl_extra_mac && *brcmf_wowl_extra_mac) {
++			u8 xmac[ETH_ALEN];
++
++			if (mac_pton(brcmf_wowl_extra_mac, xmac)) {
++				memcpy(magic + ETH_ALEN, xmac, ETH_ALEN);
++				memcpy(magic + 2 * ETH_ALEN, xmac, ETH_ALEN);
++				brcmf_hostwake_filter_add(ifp, 5, 14, NULL, magic, sizeof(magic));
++				brcmf_hostwake_filter_add(ifp, 6, 42, NULL, magic, sizeof(magic));
++				brcmf_hostwake_filter_add(ifp, 7, 62, NULL, magic, sizeof(magic));
++				brcmf_info("host-wake: extra magic MAC %pM\n", xmac);
++			} else {
++				brcmf_err("host-wake: bad wowl_extra_mac '%s'\n", brcmf_wowl_extra_mac);
++			}
++		}
++		if (any)
++			/* any unicast frame addressed to us */
++			brcmf_hostwake_filter_add(ifp, 3, 0, unicast_mask,
++						  unicast_pat, 1);
++		else
++			/* let the supplicant answer rekeys */
++			brcmf_hostwake_filter_add(ifp, 4, 12, NULL, eapol_pat, 2);
++	}
++
++	/* Prevent disassociation due to inactivity with keep-alive */
++	brcmf_keepalive_start(ifp, 30);
++}
++
++static void brcmf_hostwake_disarm(struct brcmf_cfg80211_info *cfg,
++				  struct brcmf_if *ifp)
++{
++	brcmf_hostwake_filters_clear(ifp);
++	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, cfg->wowl.pre_pmmode);
++}
++
++/*
++ * Rehearsal support for the bus driver: apply or remove the firmware side of
++ * host-wake while the system is fully awake, without marking WoWLAN active.
++ */
++int brcmf_wowl_hostwake_rehearse(struct brcmf_pub *drvr, bool arm, bool any)
++{
++	struct brcmf_cfg80211_info *cfg = drvr ? drvr->config : NULL;
++	struct brcmf_if *ifp;
++
++	if (!cfg)
++		return -ENODEV;
++	ifp = brcmf_get_ifp(drvr, 0);
++	if (!ifp || !check_vif_up(ifp->vif))
++		return -ENETDOWN;
++	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL) || cfg->wowl.active)
++		return -EBUSY;
++
++	wiphy_lock(cfg->wiphy);
++	if (arm)
++		brcmf_hostwake_arm(cfg, ifp, any);
++	else
++		brcmf_hostwake_disarm(cfg, ifp);
++	wiphy_unlock(cfg->wiphy);
++	return 0;
++}
++
+ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
+ {
+ 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+@@ -4041,7 +4239,12 @@
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+-	if (cfg->wowl.active) {
++	if (cfg->wowl.active && !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
++		/* host-wake mode: only filters and PM mode were changed */
++		brcmf_hostwake_disarm(cfg, ifp);
++		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
++		cfg->wowl.active = false;
++	} else if (cfg->wowl.active) {
+ 		brcmf_report_wowl_wakeind(wiphy, ifp);
+ 		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
+ 		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
+@@ -4178,6 +4381,11 @@
+ 		/* Configure MPC */
+ 		brcmf_set_mpc(ifp, 1);
+ 
++	} else if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
++		/* Firmware has no wowl: stay associated, the bus arms the wake */
++		brcmf_hostwake_arm(cfg, ifp, wowl->any);
++		brcmf_bus_wowl_config(cfg->pub->bus_if, true);
++		cfg->wowl.active = true;
+ 	} else {
+ 		/* Configure WOWL parameters */
+ 		brcmf_configure_wowl(cfg, ifp, wowl);
+@@ -7815,6 +8023,10 @@
+ 	.pattern_min_len = 1,
+ 	.max_pkt_offset = 1500,
+ };
++
++static const struct wiphy_wowlan_support brcmf_wowlan_hostwake_support = {
++	.flags = WIPHY_WOWLAN_ANY | WIPHY_WOWLAN_MAGIC_PKT,
++};
+ #endif
+ 
+ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
+@@ -7942,6 +8154,11 @@
+ 
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+ 		brcmf_wiphy_wowl_params(wiphy, ifp);
++#ifdef CONFIG_PM
++	else if (brcmf_wowl_hostwake &&
++		 drvr->bus_if->proto_type == BRCMF_PROTO_MSGBUF)
++		wiphy->wowlan = &brcmf_wowlan_hostwake_support;
++#endif
+ 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
+ 				     sizeof(bandlist));
+ 	if (err) {
+@@ -8548,7 +8765,8 @@
+ 		kfree(wiphy->bands[NL80211_BAND_6GHZ]);
+ 	}
+ #if IS_ENABLED(CONFIG_PM)
+-	if (wiphy->wowlan != &brcmf_wowlan_support)
++	if (wiphy->wowlan != &brcmf_wowlan_support &&
++	    wiphy->wowlan != &brcmf_wowlan_hostwake_support)
+ 		kfree(wiphy->wowlan);
+ #endif
+ }
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order -x '*.pre-*' -x '*.orig' a/cfg80211.h b/cfg80211.h
+--- a/cfg80211.h	2026-11-16 13:42:04.000000000 -0700
++++ b/cfg80211.h	2026-12-13 08:59:51.825348485 -0700
+@@ -522,4 +522,9 @@
+ int brcmf_cfg80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 			   struct cfg80211_mgmt_tx_params *params, u64 cookie);
+ 
++/* host-driven WoWLAN for firmware without the "wowl" iovar */
++bool brcmf_wowl_hostwake_active(struct brcmf_pub *drvr);
++int brcmf_wowl_hostwake_mode(void);
++int brcmf_wowl_hostwake_rehearse(struct brcmf_pub *drvr, bool arm, bool any);
++
+ #endif /* BRCMFMAC_CFG80211_H */
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order -x '*.pre-*' -x '*.orig' a/pcie.c b/pcie.c
+--- a/pcie.c	2026-11-16 13:42:04.000000000 -0700
++++ b/pcie.c	2026-12-13 12:26:10.816936957 -0700
+@@ -7,6 +7,8 @@
+ #include <linux/module.h>
+ #include <linux/firmware.h>
+ #include <linux/pci.h>
++#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
+ #include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+@@ -42,6 +44,8 @@
+ #include "chip.h"
+ #include "core.h"
+ #include "common.h"
++#include "cfg80211.h"
++#include <linux/suspend.h>
+ 
+ 
+ enum brcmf_pcie_state {
+@@ -417,6 +421,27 @@
+ 	bool irq_ready;
+ 	bool have_msi;
+ 	bool wowl_enabled;
++	/* host sleep: set after D3_ACK, cleared before D0_INFORM */
++	bool hostsleep;		/* firmware quiesced: the ISR must not touch the chip */
++	bool wake_armed;	/* an interrupt while asleep is a system wakeup */
++	bool stay_d0;		/* function left in D0 for the sleep */
++	bool irq_can_wake;	/* irqchip implements enable_irq_wake() */
++	bool irq_wake_on;
++	bool irq_parked;	/* ISR disabled the line after too many interrupts */
++	bool pme_at_resume;	/* PME_Status seen before the PCI core cleared it */
++	atomic_t sleep_irqs;	/* interrupts received while asleep */
++	int hw_irq;		/* WL_HOST_WAKE (AP gpio 228) irq, while armed */
++	struct gpio_device *hw_gdev;
++	struct device *hw_pctl;	/* pinctrl device kept in the wakeup path */
++	atomic_t hw_edges;	/* WL_HOST_WAKE edges while armed */
++	bool hw_wake_on;
++	bool pmsim;		/* hostwake_pmsim in progress */
++	bool perst_ready;	/* PERST# path prepared for this sleep */
++	bool perst_done;	/* PERST# asserted in suspend_noirq */
++	struct device_link *bt_link;	/* BT fn suspends before us (PERST#) */
++	struct gpio_device *perst_gdev;
++	struct gpio_desc *perst_desc;
++	void __iomem *perst_port;
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+ 	u32 idxbuf_sz;
+@@ -1072,10 +1097,37 @@
+ 	}
+ }
+ 
++/* More interrupts than this while asleep and the line is parked until resume. */
++#define BRCMF_PCIE_SLEEP_IRQ_MAX	32
++
++/*
++ * Interrupt while the firmware is in the D3 substate.  This can run in the
++ * middle of a system sleep transition (IRQF_NO_SUSPEND), when the function
++ * may be in D3hot: no register, config space or TCM access and no thread
++ * here.  Count it, report the wakeup, and let resume look at the hardware.
++ */
++static irqreturn_t brcmf_pcie_hostsleep_isr(int irq,
++					    struct brcmf_pciedev_info *devinfo)
++{
++	int n = atomic_inc_return(&devinfo->sleep_irqs);
++
++	if (READ_ONCE(devinfo->wake_armed))
++		pm_wakeup_dev_event(&devinfo->pdev->dev, 2000, true);
++
++	if (n >= BRCMF_PCIE_SLEEP_IRQ_MAX && !devinfo->irq_parked) {
++		devinfo->irq_parked = true;
++		disable_irq_nosync(irq);
++	}
++	return IRQ_HANDLED;
++}
++
+ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+ 
++	if (unlikely(READ_ONCE(devinfo->hostsleep)))
++		return brcmf_pcie_hostsleep_isr(irq, devinfo);
++
+ 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
+ 		brcmf_pcie_intr_disable(devinfo);
+ 		brcmf_dbg(PCIE, "Enter\n");
+@@ -1117,6 +1169,30 @@
+ }
+ 
+ 
++/*
++ * Host-wake WoWLAN needs the interrupt to stay usable while the system is
++ * suspended.  A real wakeup interrupt is preferred: the IRQ core then keeps
++ * the handler from running at all during suspend.  Irqchips without
++ * irq_set_wake (Apple AIC, as used by the Apple mailbox driver) need
++ * IRQF_NO_SUSPEND instead, which is why brcmf_pcie_hostsleep_isr() must stay
++ * off the hardware.  With host-wake disabled the stock flags are used.
++ */
++static unsigned long brcmf_pcie_irq_flags(struct brcmf_pciedev_info *devinfo)
++{
++	unsigned int irq = devinfo->pdev->irq;
++
++	devinfo->irq_can_wake = false;
++	if (!brcmf_wowl_hostwake_mode())
++		return IRQF_SHARED;
++
++	if (!enable_irq_wake(irq)) {
++		disable_irq_wake(irq);
++		devinfo->irq_can_wake = true;
++		return IRQF_SHARED;
++	}
++	return IRQF_SHARED | IRQF_NO_SUSPEND;
++}
++
+ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct pci_dev *pdev = devinfo->pdev;
+@@ -1131,7 +1207,8 @@
+ 		brcmf_dbg(PCIE, "MSI enabled\n");
+ 
+ 	if (request_threaded_irq(pdev->irq, brcmf_pcie_quick_check_isr,
+-				 brcmf_pcie_isr_thread, IRQF_SHARED,
++				 brcmf_pcie_isr_thread,
++				 brcmf_pcie_irq_flags(devinfo),
+ 				 "brcmf_pcie_intr", devinfo)) {
+ 		pci_disable_msi(pdev);
+ 		brcmf_err(bus, "Failed to request IRQ %d\n", pdev->irq);
+@@ -2928,6 +3005,23 @@
+ 		kfree(fwreq);
+ 		goto fail_brcmf;
+ 	}
++	/*
++	 * Host-wake asserts PERST# (link down) in our suspend_noirq. The BT
++	 * function shares the link, so make it a consumer of this function:
++	 * the PM core then suspends BT before us and resumes it after us,
++	 * in every phase. Created at probe so the dpm list order is right.
++	 */
++	{
++		struct pci_dev *bt = pci_get_slot(pdev->bus,
++						 PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
++		if (bt) {
++			devinfo->bt_link = device_link_add(&bt->dev, &pdev->dev,
++							    DL_FLAG_STATELESS);
++			pci_info(pdev, "host-wake: BT ordering link %s at probe\n",
++				 devinfo->bt_link ? "added" : "FAILED");
++			pci_dev_put(bt);
++		}
++	}
+ 	return 0;
+ 
+ fail_brcmf:
+@@ -2961,6 +3055,10 @@
+ 		return;
+ 
+ 	devinfo = bus->bus_priv.pcie->devinfo;
++	if (devinfo->bt_link) {
++		device_link_del(devinfo->bt_link);
++		devinfo->bt_link = NULL;
++	}
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+@@ -3002,6 +3100,340 @@
+ #ifdef CONFIG_PM
+ 
+ 
++/*
++ * WL_HOST_WAKE: on Apple silicon the BCM4388 signals host wake out of band
++ * on AP GPIO 228 (ADT /arm-io/wlan interrupts = <228 2>), and only once the
++ * PCIe link is down ("real D3").  Requested only while WoWLAN is armed.
++ */
++#define BRCMF_HW_GPIO_LABEL	"39b028000.pinctrl"
++#define BRCMF_HW_GPIO_PIN	228
++
++static void brcmf_pcie_perst_prepare(struct brcmf_pciedev_info *devinfo);
++static int brcmf_pcie_perst_resume(struct brcmf_pciedev_info *devinfo);
++static void brcmf_pcie_perst_release_res(struct brcmf_pciedev_info *devinfo);
++
++static irqreturn_t brcmf_pcie_hostwake_gpio_isr(int irq, void *arg)
++{
++	struct brcmf_pciedev_info *devinfo = arg;
++
++	atomic_inc(&devinfo->hw_edges);
++	pm_wakeup_dev_event(&devinfo->pdev->dev, 0, true);
++	return IRQ_HANDLED;
++}
++
++static void brcmf_pcie_hostwake_gpio_arm(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++	struct gpio_desc *desc;
++	int irq, ret;
++
++	atomic_set(&devinfo->hw_edges, 0);
++	if (devinfo->hw_irq > 0)
++		return;
++	devinfo->hw_gdev = gpio_device_find_by_label(BRCMF_HW_GPIO_LABEL);
++	if (!devinfo->hw_gdev) {
++		pci_info(pdev, "host-wake gpio: %s not found\n", BRCMF_HW_GPIO_LABEL);
++		return;
++	}
++	desc = gpio_device_get_desc(devinfo->hw_gdev, BRCMF_HW_GPIO_PIN);
++	irq = IS_ERR(desc) ? -ENODEV : gpiod_to_irq(desc);
++	if (irq <= 0) {
++		pci_info(pdev, "host-wake gpio: no irq (%d)\n", irq);
++		goto put;
++	}
++	ret = request_irq(irq, brcmf_pcie_hostwake_gpio_isr,
++			  IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND | IRQF_ONESHOT,
++			  "brcmf-wl-host-wake", devinfo);
++	if (ret) {
++		pci_info(pdev, "host-wake gpio: request_irq(%d) failed %d\n", irq, ret);
++		goto put;
++	}
++	devinfo->hw_irq = irq;
++	/* Apple GPIO has no irq_set_wake: IRQF_NO_SUSPEND keeps it live */
++	devinfo->hw_wake_on = !enable_irq_wake(irq);
++	ret = devinfo->hw_wake_on;
++	/* keep the GPIO block's power domain (ACTIVE_WAKEUP) on across s2idle */
++	devinfo->hw_pctl = gpio_device_to_device(devinfo->hw_gdev)->parent;
++	if (devinfo->hw_pctl) {
++		device_set_wakeup_capable(devinfo->hw_pctl, true);
++		device_wakeup_enable(devinfo->hw_pctl);
++	}
++	pci_info(pdev, "host-wake gpio %d armed (irq %d, irq_wake %d, level now %d)\n",
++		 BRCMF_HW_GPIO_PIN, irq, ret, gpiod_get_raw_value(desc));
++	return;
++put:
++	gpio_device_put(devinfo->hw_gdev);
++	devinfo->hw_gdev = NULL;
++}
++
++static unsigned int brcmf_pcie_hostwake_gpio_disarm(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->hw_irq > 0) {
++		if (devinfo->hw_wake_on)
++			disable_irq_wake(devinfo->hw_irq);
++		devinfo->hw_wake_on = false;
++		free_irq(devinfo->hw_irq, devinfo);
++		devinfo->hw_irq = 0;
++		if (devinfo->hw_pctl)
++			device_wakeup_disable(devinfo->hw_pctl);
++		devinfo->hw_pctl = NULL;
++		gpio_device_put(devinfo->hw_gdev);
++		devinfo->hw_gdev = NULL;
++	}
++	return atomic_read(&devinfo->hw_edges);
++}
++
++/*
++ * The firmware acknowledged D3_INFORM: it has stopped host DMA and ring
++ * processing until it sees D0_INFORM.  From here on the interrupt handler
++ * stays off the chip.  When host-wake WoWLAN is active, also arm the wake.
++ */
++static void brcmf_pcie_hostsleep_begin(struct brcmf_pciedev_info *devinfo,
++				       struct brcmf_bus *bus)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++
++	atomic_set(&devinfo->sleep_irqs, 0);
++	devinfo->pme_at_resume = false;
++	devinfo->stay_d0 = false;
++	WRITE_ONCE(devinfo->hostsleep, true);
++	/* a handler that raced with the D3 ACK finishes its register access */
++	synchronize_irq(pdev->irq);
++
++	if ((!devinfo->wowl_enabled || !brcmf_wowl_hostwake_active(bus->drvr)) &&
++	    !devinfo->pmsim)
++		return;
++
++	if (brcmf_wowl_hostwake_mode() == 2) {
++		/*
++		 * Keep the function in D0 so that it can still raise its MSI:
++		 * with the state saved here the PCI core skips the D3hot
++		 * transition.  The firmware is in its D3 substate regardless.
++		 */
++		devinfo->stay_d0 = true;
++		if (pci_enable_wake(pdev, PCI_D0, true))
++			pci_info(pdev, "host-wake: PME from D0 not armed\n");
++		pci_save_state(pdev);
++	}
++	if (devinfo->irq_can_wake)
++		devinfo->irq_wake_on = !enable_irq_wake(pdev->irq);
++	brcmf_pcie_hostwake_gpio_arm(devinfo);
++	brcmf_pcie_perst_prepare(devinfo);
++	WRITE_ONCE(devinfo->wake_armed, true);
++	pci_info(pdev, "host-wake WoWLAN armed, firmware in D3 substate, function %s\n",
++		 devinfo->stay_d0 ? "stays in D0 (MSI/PME wake)" :
++				    "goes to D3hot (PME wake)");
++}
++
++/* Undo brcmf_pcie_hostsleep_begin(); returns the interrupts seen while asleep. */
++static unsigned int brcmf_pcie_hostsleep_end(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++	bool armed = devinfo->wake_armed;
++	unsigned int n;
++
++	WRITE_ONCE(devinfo->wake_armed, false);
++	WRITE_ONCE(devinfo->hostsleep, false);
++	if (devinfo->perst_done) {
++		pci_info(pdev, "host-wake: PERST# still asserted at resume, releasing\n");
++		brcmf_pcie_perst_resume(devinfo);
++	}
++	if (devinfo->perst_ready)
++		brcmf_pcie_perst_release_res(devinfo);
++	if (devinfo->hw_irq > 0)
++		pci_info(pdev, "host-wake gpio: %u edge(s) while armed\n",
++			 brcmf_pcie_hostwake_gpio_disarm(devinfo));
++	if (devinfo->irq_wake_on) {
++		disable_irq_wake(pdev->irq);
++		devinfo->irq_wake_on = false;
++	}
++	synchronize_irq(pdev->irq);
++	if (devinfo->irq_parked) {
++		devinfo->irq_parked = false;
++		enable_irq(pdev->irq);
++	}
++	n = atomic_xchg(&devinfo->sleep_irqs, 0);
++	if (armed || n)
++		pci_info(pdev, "host-wake: %u interrupt(s) while asleep, PME_Status=%d%s\n",
++			 n, devinfo->pme_at_resume, armed ? "" : " (not armed)");
++	return n;
++}
++
++
++/*
++ * Out-of-band host wake only fires once the PCIe link is down ("real D3",
++ * as macOS does for S2R).  With wowl_hostwake_perst=1 (needs
++ * wowl_hostwake_d0=1, so the PCI core leaves config space alone in s2idle)
++ * PERST# of port0 is asserted in suspend_noirq, after the Bluetooth
++ * function has saved its state, and released in resume_noirq before
++ * anything touches the device again.
++ */
++static int brcmf_wowl_hostwake_perst;
++module_param_named(wowl_hostwake_perst, brcmf_wowl_hostwake_perst, int, 0644);
++MODULE_PARM_DESC(wowl_hostwake_perst,
++		 "Host-wake: assert PERST# while suspended so the firmware uses WL_HOST_WAKE (needs wowl_hostwake_d0=1)");
++
++#define BRCMF_PERST_PORT0_PHYS	0x594008000ULL
++#define BRCMF_PERST_PIN		4
++
++static void brcmf_pcie_perst_release_res(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->perst_port)
++		iounmap(devinfo->perst_port);
++	devinfo->perst_port = NULL;
++	if (devinfo->perst_gdev)
++		gpio_device_put(devinfo->perst_gdev);
++	devinfo->perst_gdev = NULL;
++	devinfo->perst_desc = NULL;
++	devinfo->perst_ready = false;
++}
++
++static void brcmf_pcie_perst_prepare(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++
++	devinfo->perst_ready = false;
++	devinfo->perst_done = false;
++	if (!brcmf_wowl_hostwake_perst || !devinfo->stay_d0 || devinfo->hw_irq <= 0)
++		return;
++	devinfo->perst_gdev = gpio_device_find_by_label(BRCMF_HW_GPIO_LABEL);
++	if (!devinfo->perst_gdev)
++		goto fail;
++	devinfo->perst_desc = gpio_device_get_desc(devinfo->perst_gdev, BRCMF_PERST_PIN);
++	if (IS_ERR(devinfo->perst_desc))
++		goto fail;
++	devinfo->perst_port = ioremap_np(BRCMF_PERST_PORT0_PHYS, 0x4000);
++	if (!devinfo->perst_port)
++		goto fail;
++	devinfo->perst_ready = true;
++	if (!devinfo->bt_link) {
++		struct pci_dev *bt = pci_get_slot(pdev->bus,
++						 PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
++		if (bt) {
++			/* consumers suspend before suppliers, even with async PM */
++			devinfo->bt_link = device_link_add(&bt->dev, &pdev->dev,
++							    DL_FLAG_STATELESS);
++			pci_info(pdev, "host-wake: BT ordering link %s\n",
++				 devinfo->bt_link ? "added" : "FAILED");
++			pci_dev_put(bt);
++		}
++	}
++	pci_info(pdev, "host-wake: PERST# will be asserted for the sleep\n");
++	return;
++fail:
++	pci_info(pdev, "host-wake: PERST# path unavailable\n");
++	brcmf_pcie_perst_release_res(devinfo);
++}
++
++static int brcmf_pcie_pm_suspend_noirq(struct device *dev)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++	struct brcmf_pciedev_info *devinfo;
++
++	if (!bus || !bus->bus_priv.pcie)
++		return 0;
++	devinfo = bus->bus_priv.pcie->devinfo;
++	if (!devinfo->perst_ready || !READ_ONCE(devinfo->wake_armed))
++		return 0;
++	{
++		/*
++		 * The BT function (same chip, same link) may still be in its own
++		 * noirq suspend on another async thread, touching config space.
++		 * Wait for it (or for the PM core to have skipped it) before the
++		 * link goes down; give up on Wi-Fi wake rather than crash.
++		 */
++		struct pci_dev *bt = pci_get_slot(devinfo->pdev->bus,
++				PCI_DEVFN(PCI_SLOT(devinfo->pdev->devfn), 1));
++		unsigned int waited = 0;
++		bool ok = true;
++
++		if (bt) {
++			while (!bt->dev.power.is_noirq_suspended &&
++			       !bt->dev.power.direct_complete && waited < 500) {
++				usleep_range(1000, 2000);
++				waited++;
++			}
++			ok = bt->dev.power.is_noirq_suspended ||
++			     bt->dev.power.direct_complete;
++			pci_info(devinfo->pdev, "host-wake: BT fn %s after ~%u ms (noirq=%d direct=%d drv=%s)\n",
++				 ok ? "quiet" : "STILL BUSY", waited,
++				 bt->dev.power.is_noirq_suspended,
++				 bt->dev.power.direct_complete,
++				 bt->dev.driver ? bt->dev.driver->name : "none");
++			pci_dev_put(bt);
++		}
++		if (!ok) {
++			pci_warn(devinfo->pdev, "host-wake: NOT asserting PERST# (no Wi-Fi wake this sleep)\n");
++			return 0;
++		}
++	}
++	/* state was saved in hostsleep_begin (stay_d0): the core skips us */
++	gpiod_set_value_cansleep(devinfo->perst_desc, 1);
++	devinfo->perst_done = true;
++	pci_info(devinfo->pdev, "host-wake: PERST# asserted, link going down\n");
++	return 0;
++}
++
++/* Bring the link back; returns 0 when it is up and config space restored. */
++static int brcmf_pcie_perst_resume(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev, *bt;
++	void __iomem *port = devinfo->perst_port;
++	u32 sts = 0, link = 0;
++	int i;
++
++	devinfo->perst_done = false;
++	gpiod_set_value_cansleep(devinfo->perst_desc, 0);
++	msleep(100);
++	for (i = 0; i < 25; i++) {
++		sts = readl(port + 0x804);
++		if (sts & 1)
++			break;
++		msleep(10);
++	}
++	link = readl(port + 0x208);
++	if (!(link & 1)) {
++		writel(1, port + 0x080);
++		for (i = 0; i < 100; i++) {
++			link = readl(port + 0x208);
++			if (link & 1)
++				break;
++			msleep(10);
++		}
++	}
++	pci_info(pdev, "host-wake: PERST# released, port status %#x, link %s (%#x)\n",
++		 sts, (link & 1) ? "up" : "DOWN", link);
++	if (!(link & 1))
++		return -EIO;
++	msleep(50);
++	pci_restore_state(pdev);
++	bt = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
++	if (bt) {
++		pci_restore_state(bt);	/* no-op unless its state was saved */
++		pci_dev_put(bt);
++	}
++	return 0;
++}
++
++/* Sample PME_Status before the PCI core's resume clears it (diagnostics only). */
++static int brcmf_pcie_pm_resume_noirq(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++	u16 pmcsr;
++
++	if (!bus || !bus->bus_priv.pcie || !pdev->pm_cap)
++		return 0;
++	if (bus->bus_priv.pcie->devinfo->perst_done &&
++	    brcmf_pcie_perst_resume(bus->bus_priv.pcie->devinfo))
++		return 0;	/* link dead: leave config space alone */
++	if (!pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr) &&
++	    pmcsr != 0xffff)
++		bus->bus_priv.pcie->devinfo->pme_at_resume =
++			!!(pmcsr & PCI_PM_CTRL_PME_STATUS);
++	return 0;
++}
++
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -3027,6 +3459,7 @@
+ 	}
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	brcmf_pcie_hostsleep_begin(devinfo, bus);
+ 
+ 	return 0;
+ }
+@@ -3037,6 +3470,7 @@
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_bus *bus;
+ 	struct pci_dev *pdev;
++	unsigned int sleep_irqs;
+ 	int err;
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+@@ -3045,6 +3479,8 @@
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
++	sleep_irqs = brcmf_pcie_hostsleep_end(devinfo);
++
+ 	/* Check if device is still up and running, if so we are ready */
+ 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+ 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
+@@ -3058,6 +3494,9 @@
+ 		brcmf_pcie_intr_enable(devinfo);
+ 		brcmf_pcie_hostready(devinfo);
+ 		brcmf_pcie_fwcon_timer(devinfo, true);
++		/* an MSI swallowed while asleep may have announced ring work */
++		if (sleep_irqs)
++			irq_wake_thread(devinfo->pdev->irq, devinfo);
+ 		return 0;
+ 	}
+ 
+@@ -3079,10 +3518,390 @@
+ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+ 	.suspend = brcmf_pcie_pm_enter_D3,
+ 	.resume = brcmf_pcie_pm_leave_D3,
++	.resume_noirq = brcmf_pcie_pm_resume_noirq,
++	.suspend_noirq = brcmf_pcie_pm_suspend_noirq,
+ 	.freeze = brcmf_pcie_pm_enter_D3,
+ 	.restore = brcmf_pcie_pm_leave_D3,
+ };
+ 
++/*
++ * Host-sleep rehearsal: run the driver's own suspend and resume steps while
++ * the system stays fully awake (and logging), and report how the firmware
++ * signals a wake frame while it is in the D3 substate.
++ *
++ *   echo "10 magic" > /sys/bus/pci/devices/0000:01:00.0/hostwake_rehearse
++ *   echo "10 any"   > ...       (any unicast frame is a wake frame)
++ *   cat /sys/bus/pci/devices/0000:01:00.0/hostwake_rehearse
++ *
++ * Wi-Fi traffic is paused for the given number of seconds (1-60).  No PM core
++ * involvement, no IOMMU suspend, the function stays in D0.
++ */
++static char brcmf_pcie_rehearse_result[200] = "never run\n";
++
++static ssize_t hostwake_rehearse_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s", brcmf_pcie_rehearse_result);
++}
++
++static ssize_t hostwake_rehearse_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct brcmf_pciedev_info *devinfo;
++	struct brcmf_bus *bus;
++	char what[8] = "magic";
++	unsigned long ev0 = 0, ev1 = 0;
++	unsigned int secs, irqs, sleep_flags;
++	u16 pmcsr = 0;
++	bool any;
++	int ret;
++
++	if (sscanf(buf, "%u %7s", &secs, what) < 1 || secs < 1 || secs > 60)
++		return -EINVAL;
++	any = !strcmp(what, "any");
++	if (!any && strcmp(what, "magic"))
++		return -EINVAL;
++	if (!brcmf_wowl_hostwake_mode())
++		return -EOPNOTSUPP;
++
++	/* keep a real system sleep transition out of the rehearsal */
++	sleep_flags = lock_system_sleep();
++
++	bus = dev_get_drvdata(dev);
++	ret = -ENETDOWN;
++	if (!bus || !bus->drvr || bus->state != BRCMF_BUS_UP)
++		goto unlock;
++	devinfo = bus->bus_priv.pcie->devinfo;
++	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
++		goto unlock;
++
++	ret = brcmf_wowl_hostwake_rehearse(bus->drvr, true, any);
++	if (ret)
++		goto unlock;
++
++	if (dev->power.wakeup)
++		ev0 = dev->power.wakeup->event_count;
++
++	ret = brcmf_pcie_pm_enter_D3(dev);
++	if (ret) {
++		brcmf_wowl_hostwake_rehearse(bus->drvr, false, any);
++		scnprintf(brcmf_pcie_rehearse_result,
++			  sizeof(brcmf_pcie_rehearse_result),
++			  "failed: firmware did not acknowledge D3_INFORM (%d)\n",
++			  ret);
++		goto unlock;
++	}
++
++	/* PME_En, so that a PME shows up at the root port as it would in D0 sleep */
++	pci_enable_wake(pdev, PCI_D0, true);
++	msleep(secs * 1000);
++	if (pdev->pm_cap)
++		pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
++	pci_enable_wake(pdev, PCI_D0, false);
++	irqs = atomic_read(&devinfo->sleep_irqs);
++	if (dev->power.wakeup)
++		ev1 = dev->power.wakeup->event_count;
++
++	/* may re-probe the device when the firmware did not survive */
++	ret = brcmf_pcie_pm_leave_D3(dev);
++	bus = dev_get_drvdata(dev);
++	if (!ret && bus && bus->drvr && bus->state == BRCMF_BUS_UP)
++		brcmf_wowl_hostwake_rehearse(bus->drvr, false, any);
++
++	scnprintf(brcmf_pcie_rehearse_result, sizeof(brcmf_pcie_rehearse_result),
++		  "%us %s: D3_ACK ok, MSI while in D3 substate: %u, PME_Status at end: %d, PME wakeup events: %lu, resume: %s (%d)\n",
++		  secs, what, irqs, !!(pmcsr & PCI_PM_CTRL_PME_STATUS),
++		  ev1 - ev0,
++		  ret ? "FAILED" :
++		  (bus && bus->state == BRCMF_BUS_UP) ? "hot" : "re-probed", ret);
++	pci_info(pdev, "host-wake rehearsal: %s", brcmf_pcie_rehearse_result);
++
++unlock:
++	unlock_system_sleep(sleep_flags);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(hostwake_rehearse);
++
++/*
++ * "Real D3" rehearsal: like hostwake_rehearse, but after D3_ACK the link is
++ * taken down by asserting PERST# (port0 reset GPIO, AP gpio 4) with power
++ * left on, as macOS does for S2R.  Watches the WLAN host-wake line (AP gpio
++ * 228) from the kernel too.  Function 1 (Bluetooth) must be unbound first.
++ *
++ *   echo SECS > /sys/bus/pci/devices/0000:01:00.0/hostwake_reald3
++ */
++#define RD3_PORT0_PHYS		0x594008000ULL
++#define RD3_PORT_LTSSMCTL	0x080
++#define RD3_PORT_LINKSTS	0x208
++#define RD3_PORT_STATUS		0x804
++#define RD3_GPIO_LABEL		"39b028000.pinctrl"
++#define RD3_PERST_PIN		4
++#define RD3_HOSTWAKE_PIN	228
++
++static char brcmf_pcie_reald3_result[256] = "never run\n";
++
++static ssize_t hostwake_reald3_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s", brcmf_pcie_reald3_result);
++}
++
++static ssize_t hostwake_reald3_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct pci_dev *pdev = to_pci_dev(dev), *bt = NULL;
++	struct brcmf_pciedev_info *devinfo;
++	struct brcmf_bus *bus;
++	struct gpio_device *gdev = NULL;
++	struct gpio_desc *perst, *hw;
++	void __iomem *port = NULL;
++	unsigned int secs, sleep_flags, i, edges = 0, hw_hi_ms = 0;
++	int first_hi_ms = -1, last = 0, v, ret;
++	unsigned long t0;
++	u32 sts = 0, link = 0;
++	bool link_up = false;
++	unsigned long wev0 = 0, wev1 = 0;
++	int edges_irq = 0;
++
++	unsigned int ctlperst = 0, filt = 0;
++
++	if (sscanf(buf, "%u %u %u", &secs, &ctlperst, &filt) < 1 || secs < 1 || secs > 60)
++		return -EINVAL;
++
++	bt = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
++	if (bt && bt->dev.driver) {
++		pci_dev_put(bt);
++		pci_info(pdev, "reald3: unbind the Bluetooth function first\n");
++		return -EBUSY;
++	}
++	gdev = gpio_device_find_by_label(RD3_GPIO_LABEL);
++	if (!gdev) { ret = -ENODEV; goto out_put; }
++	perst = gpio_device_get_desc(gdev, RD3_PERST_PIN);
++	hw = gpio_device_get_desc(gdev, RD3_HOSTWAKE_PIN);
++	if (IS_ERR(perst) || IS_ERR(hw)) { ret = -ENODEV; goto out_put; }
++	port = ioremap_np(RD3_PORT0_PHYS, 0x4000); /* Apple SoC MMIO must be non-posted */
++	if (!port) { ret = -ENOMEM; goto out_put; }
++
++	sleep_flags = lock_system_sleep();
++	bus = dev_get_drvdata(dev);
++	ret = -ENETDOWN;
++	if (!bus || !bus->drvr || bus->state != BRCMF_BUS_UP)
++		goto unlock;
++	devinfo = bus->bus_priv.pcie->devinfo;
++	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
++		goto unlock;
++
++	pci_info(pdev, "reald3[1]: D3_INFORM, hostwake=%d linksts=%#x\n",
++		 gpiod_get_raw_value(hw), readl(port + RD3_PORT_LINKSTS));
++	if (filt) {
++		ret = brcmf_wowl_hostwake_rehearse(bus->drvr, true, filt == 2);
++		pci_info(pdev, "reald3: wake filter %s armed (%d)\n", filt == 2 ? "any" : "magic", ret);
++		if (ret)
++			goto unlock;
++	}
++	ret = brcmf_pcie_pm_enter_D3(dev);
++	if (ret) {
++		if (filt)
++			brcmf_wowl_hostwake_rehearse(bus->drvr, false, filt == 2);
++		scnprintf(brcmf_pcie_reald3_result, sizeof(brcmf_pcie_reald3_result),
++			  "failed: no D3_ACK (%d)\n", ret);
++		goto unlock;
++	}
++	if (filt && devinfo->hw_irq <= 0)
++		brcmf_pcie_hostwake_gpio_arm(devinfo);
++	if (dev->power.wakeup)
++		wev0 = dev->power.wakeup->event_count;
++	pci_save_state(pdev);
++	if (bt)
++		pci_save_state(bt);
++	disable_irq(pdev->irq);
++	pci_info(pdev, "reald3[2]: D3_ACK ok, state saved, asserting PERST#\n");
++
++	gpiod_set_value_cansleep(perst, 1);
++	if (ctlperst) {
++		writel(readl(port + 0x82c) & ~1u, port + 0x82c);
++		pci_info(pdev, "reald3: controller PERST asserted too (%#x)\n", readl(port + 0x82c));
++	}
++	msleep(100);
++	pci_info(pdev, "reald3: 100 ms after PERST#: linksts=%#x\n", readl(port + RD3_PORT_LINKSTS));
++	t0 = jiffies;
++	/* poll the host-wake line every 10 ms */
++	for (i = 0; i < secs * 100; i++) {
++		v = gpiod_get_raw_value(hw);
++		if (v) { hw_hi_ms += 10; if (first_hi_ms < 0) first_hi_ms = i * 10; }
++		if (i && v != last) {
++			edges++;
++			pci_info(pdev, "reald3: host-wake line -> %d at %u ms\n", v, i * 10);
++		}
++		last = v;
++		msleep(10);
++	}
++	pci_info(pdev, "reald3[3]: %u ms in link-down D3, host-wake edges %u, high %u ms (first %d ms), linksts=%#x; deasserting PERST#\n",
++		 jiffies_to_msecs(jiffies - t0), edges, hw_hi_ms, first_hi_ms,
++		 readl(port + RD3_PORT_LINKSTS));
++
++	if (ctlperst)
++		writel(readl(port + 0x82c) | 1u, port + 0x82c);
++	if (dev->power.wakeup)
++		wev1 = dev->power.wakeup->event_count;
++	pci_info(pdev, "reald3: wl-host-wake irq edges %d, wakeup events %lu\n", atomic_read(&devinfo->hw_edges), wev1 - wev0);
++	gpiod_set_value_cansleep(perst, 0);
++	msleep(100);
++	for (i = 0; i < 25; i++) {
++		sts = readl(port + RD3_PORT_STATUS);
++		if (sts & 1) break;
++		msleep(10);
++	}
++	link = readl(port + RD3_PORT_LINKSTS);
++	if (!(link & 1)) {
++		writel(1, port + RD3_PORT_LTSSMCTL);
++		for (i = 0; i < 100; i++) {
++			link = readl(port + RD3_PORT_LINKSTS);
++			if (link & 1) break;
++			msleep(10);
++		}
++	}
++	link_up = link & 1;
++	pci_info(pdev, "reald3[4]: port status %#x, link %s (%#x)\n", sts,
++		 link_up ? "UP" : "DOWN", link);
++	if (!link_up) {
++		/* leave the IRQ off and the device alone: remove/rescan from userspace */
++		scnprintf(brcmf_pcie_reald3_result, sizeof(brcmf_pcie_reald3_result),
++			  "%us: host-wake edges %u high %u ms first %d ms; LINK DID NOT COME BACK\n",
++			  secs, edges, hw_hi_ms, first_hi_ms);
++		ret = -EIO;
++		goto unlock;
++	}
++	msleep(50);
++	pci_restore_state(pdev);
++	if (bt)
++		pci_restore_state(bt);
++	enable_irq(pdev->irq);
++	pci_info(pdev, "reald3[5]: config restored, D3 exit\n");
++
++	edges_irq = atomic_read(&devinfo->hw_edges);
++	if (devinfo->hw_irq > 0)
++		brcmf_pcie_hostwake_gpio_disarm(devinfo);
++	ret = brcmf_pcie_pm_leave_D3(dev);
++	bus = dev_get_drvdata(dev);
++	if (filt && !ret && bus && bus->drvr && bus->state == BRCMF_BUS_UP)
++		brcmf_wowl_hostwake_rehearse(bus->drvr, false, filt == 2);
++	scnprintf(brcmf_pcie_reald3_result, sizeof(brcmf_pcie_reald3_result),
++		  "%us: host-wake edges %u, high %u ms, first high at %d ms; irq edges %d, wakeup events %lu; link up; resume: %s (%d)\n",
++		  secs, edges, hw_hi_ms, first_hi_ms, edges_irq, wev1 - wev0,
++		  ret ? "FAILED" :
++		  (bus && bus->state == BRCMF_BUS_UP) ? "hot" : "re-probed", ret);
++	pci_info(pdev, "reald3 result: %s", brcmf_pcie_reald3_result);
++unlock:
++	unlock_system_sleep(sleep_flags);
++out_put:
++	if (port)
++		iounmap(port);
++	if (gdev)
++		gpio_device_put(gdev);
++	pci_dev_put(bt);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(hostwake_reald3);
++
++/*
++ * Run the driver's own system-sleep callbacks in suspend order with the
++ * system awake: suspend, suspend_noirq, (SECS), resume_noirq, resume, as for
++ * s2idle with WoWLAN armed.  Needs wowl_hostwake_d0=1 wowl_hostwake_perst=1
++ * and the Bluetooth function unbound.
++ *   echo "SECS [any]" > /sys/bus/pci/devices/0000:01:00.0/hostwake_pmsim
++ */
++static char brcmf_pcie_pmsim_result[200] = "never run\n";
++
++static ssize_t hostwake_pmsim_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s", brcmf_pcie_pmsim_result);
++}
++
++static ssize_t hostwake_pmsim_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct pci_dev *pdev = to_pci_dev(dev), *bt;
++	struct brcmf_pciedev_info *devinfo;
++	struct brcmf_bus *bus;
++	char what[8] = "magic";
++	unsigned int secs, sleep_flags, i, edges = 0;
++	unsigned long wev0 = 0, wev1 = 0;
++	bool any, perst = false;
++	int ret;
++
++	if (sscanf(buf, "%u %7s", &secs, what) < 1 || secs < 1 || secs > 60)
++		return -EINVAL;
++	any = !strcmp(what, "any");
++	if (brcmf_wowl_hostwake_mode() != 2 || !brcmf_wowl_hostwake_perst)
++		return -EOPNOTSUPP;
++	bt = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
++	if (bt && bt->dev.driver) {
++		pci_dev_put(bt);
++		return -EBUSY;
++	}
++	pci_dev_put(bt);
++
++	sleep_flags = lock_system_sleep();
++	bus = dev_get_drvdata(dev);
++	ret = -ENETDOWN;
++	if (!bus || !bus->drvr || bus->state != BRCMF_BUS_UP)
++		goto unlock;
++	devinfo = bus->bus_priv.pcie->devinfo;
++	ret = brcmf_wowl_hostwake_rehearse(bus->drvr, true, any);
++	if (ret)
++		goto unlock;
++	devinfo->wowl_enabled = true;	/* as brcmf_pcie_wowl_config() would */
++	devinfo->pmsim = true;
++	if (dev->power.wakeup)
++		wev0 = dev->power.wakeup->event_count;
++	ret = brcmf_pcie_pm_enter_D3(dev);
++	if (ret)
++		goto disarm;
++	perst = devinfo->perst_ready;
++	brcmf_pcie_pm_suspend_noirq(dev);
++	for (i = 0; i < secs * 10; i++) {
++		msleep(100);
++		if (atomic_read(&devinfo->hw_edges))
++			break;	/* a real s2idle would resume here */
++	}
++	edges = atomic_read(&devinfo->hw_edges);
++	if (dev->power.wakeup)
++		wev1 = dev->power.wakeup->event_count;
++	brcmf_pcie_pm_resume_noirq(dev);
++	ret = brcmf_pcie_pm_leave_D3(dev);
++	bus = dev_get_drvdata(dev);
++disarm:
++	if (bus && bus->bus_priv.pcie) {
++		bus->bus_priv.pcie->devinfo->wowl_enabled = false;
++		bus->bus_priv.pcie->devinfo->pmsim = false;
++	}
++	if (!ret && bus && bus->drvr && bus->state == BRCMF_BUS_UP)
++		brcmf_wowl_hostwake_rehearse(bus->drvr, false, any);
++	scnprintf(brcmf_pcie_pmsim_result, sizeof(brcmf_pcie_pmsim_result),
++		  "%us %s: perst %d, wake edges %u after %u ms, wakeup events %lu, resume: %s (%d)\n",
++		  secs, what, perst, edges, i * 100, wev1 - wev0,
++		  ret ? "FAILED" : (bus && bus->state == BRCMF_BUS_UP) ? "hot" : "re-probed", ret);
++	pci_info(pdev, "host-wake pmsim: %s", brcmf_pcie_pmsim_result);
++unlock:
++	unlock_system_sleep(sleep_flags);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(hostwake_pmsim);
++
++static struct attribute *brcmf_pcie_dev_attrs[] = {
++	&dev_attr_hostwake_rehearse.attr,
++	&dev_attr_hostwake_reald3.attr,
++	&dev_attr_hostwake_pmsim.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(brcmf_pcie_dev);
++
+ 
+ #endif /* CONFIG_PM */
+ 
+@@ -3148,6 +3967,7 @@
+ 	.remove = brcmf_pcie_remove,
+ #ifdef CONFIG_PM
+ 	.driver.pm = &brcmf_pciedrvr_pm,
++	.dev_groups = brcmf_pcie_dev_groups,
+ #endif
+ 	.driver.coredump = brcmf_dev_coredump,
+ };
