@@ -47,6 +47,7 @@ export function getPostBySlug(slug: string) {
       date: data.date ?? "",
       lastUpdated: stat.mtime.toISOString(),
       description: data.description,
+      category: data.category as string | undefined,
     },
     content,
   };
@@ -58,3 +59,7 @@ export function getAllSlugs(): string[] {
     .filter((f) => f.endsWith(".md"))
     .map((f) => f.replace(/\.md$/, ""));
 }
+
+export const TINKERING = "Tinkering Notes";
+export const TINKERING_NOTE =
+  "Tinkering Notes are heavily written with AI. They're a record of interesting things I found while tinkering, not polished writing. My other posts aren't written this way.";

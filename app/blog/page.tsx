@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import Header from "@/components/Header";
-import { getAllPosts } from "@/lib/blog";
+import { getAllPosts, TINKERING, TINKERING_NOTE } from "@/lib/blog";
 
 export const metadata: Metadata = { title: "Ben Potter | Blog" };
 
@@ -25,6 +25,9 @@ export default function BlogPage() {
         {[...grouped.entries()].map(([category, categoryPosts]) => (
           <section key={category}>
             <h3 style={{ fontSize: "1.1em", fontWeight: 600 }}>{category}</h3>
+            {category === TINKERING && (
+              <p style={{ fontSize: "0.9em", color: "#666" }}>{TINKERING_NOTE}</p>
+            )}
             <ul>
               {categoryPosts.map((post) => (
                 <li key={post.slug}>

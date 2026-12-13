@@ -6,7 +6,7 @@ import rehypeSlug from "rehype-slug";
 import rehypeAutolinkHeadings from "rehype-autolink-headings";
 import remarkGfm from "remark-gfm";
 import Header from "@/components/Header";
-import { getPostBySlug, getAllSlugs } from "@/lib/blog";
+import { getPostBySlug, getAllSlugs, TINKERING, TINKERING_NOTE } from "@/lib/blog";
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -57,6 +57,9 @@ export default async function BlogPostPage({ params }: Props) {
             <> · Last updated {new Date(post.meta.lastUpdated).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })}</>
           )}
         </p>
+        {post.meta.category === TINKERING && (
+          <p style={{ fontSize: "0.9em", color: "#666", fontStyle: "italic" }}>{TINKERING_NOTE}</p>
+        )}
         <MDXRemote
           source={post.content.replace(/^#\s+.+\n*/m, "")}
           components={{
